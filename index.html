@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gorilla Climb VR</title>
+<meta name="claude:search" content="A Gorilla Tag style VR climbing game for Meta Quest in the browser. Walk with the left stick, swing your arms to run faster, grab walls to climb, change skin colour and teleport between maps on a PC, and play with others online. Looks like a low-poly pixel gorilla in grey and forest maps.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#101114;--fg:#ececee;--muted:#a4a6ad;--btn:#d8d8de;--btnfg:#15161a}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:14px;text-align:center;padding:24px 24px 40px;background:linear-gradient(to bottom,rgba(16,17,20,0) 35%,rgba(16,17,20,.92))}
+h1{margin:0;font-size:2rem}
+p{margin:0;max-width:38rem;color:var(--muted);line-height:1.5}
+button{font:inherit;font-weight:600;font-size:1.2rem;padding:14px 32px;border:0;border-radius:12px;background:var(--btn);color:var(--btnfg);cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>Gorilla Climb VR</h1>
+  <p>Open this page in the Meta Quest Browser, then tap Enter VR. Move with the left thumbstick and swing your arms like you’re running to go faster. Press A on the right controller to jump. Squeeze the grip (or pull the trigger) near a wall to grab it and climb. Touch the PC screen on the table near the start to change your skin colour or teleport to another map. Everyone who opens this page joins the same online room; add #yourname to the address for a private room.</p>
+  <button id="enter" disabled>Checking VR…</button>
+  <p id="msg"></p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const THREE = window.THREE;
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x70747a);
+scene.fog = new THREE.Fog(0x70747a, 25, 90);
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 200);
+const rig = new THREE.Group(); rig.add(camera); scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x555560, 0.95));
+const sun = new THREE.DirectionalLight(0xffffff, 0.6); sun.position.set(10,30,5); scene.add(sun);
+
+// ---------- Settings ----------
+const HAND_R = 0.1, REACH = 1.2;                 // hand size, arm reach multiplier
+const WALK = 3.0, RUN_MAX = 10;                  // m/s: walking speed and the speed limit
+const SWING_MIN = 0.25, SWING_MAX = 2.4;         // arm swing speed range (m/s) that maps to walk..run
+const JUMP_V = 5.2, MAXV = 11;
+const GRAB_RANGE = 0.28, CLIMB_GAIN = 1.4;       // easier climbing: bigger grab range, every pull moves you further
+const HAND_TILT = -0.35;                         // tilts the virtual hand relative to the controller
+const V3 = (x,y,z) => new THREE.Vector3(x,y,z);
+const phong = o => new THREE.MeshPhongMaterial(Object.assign({flatShading:true, shininess:0, specular:0x000000}, o));
+const UP = V3(0,1,0);
+
+// ---------- Materials / skins ----------
+function pixelTex(lo, hi, tint, rx, ry){
+  const c = document.createElement('canvas'); c.width = c.height = 16; const g = c.getContext('2d');
+  for(let y=0;y<16;y++) for(let x=0;x<16;x++){ const v = Math.floor(lo+Math.random()*(hi-lo)); g.fillStyle = 'rgb('+v+','+v+','+(v+tint)+')'; g.fillRect(x,y,1,1); }
+  const t = new THREE.CanvasTexture(c); t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestFilter;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx,ry); return t;
+}
+const texBody = pixelTex(170,235,0,1,1), texArm = pixelTex(170,235,0,2,4);
+const SKINS = [['Gorilla grey',0x3c3c42],['Black',0x16161a],['Brown',0x5a3a22],['Teal',0x16a89c],['Blue',0x2f5fe0],
+  ['Red',0xd03a3a],['Green',0x3fae4a],['Purple',0x8b4fd8],['Orange',0xf08a24],['Pink',0xf06aa8]];
+let skinIdx = 0;
+try{ const sv = parseInt(localStorage.getItem('skinIdx')); if(sv >= 0 && sv < SKINS.length) skinIdx = sv; }catch(e){}
+const darkMat = phong({color:SKINS[skinIdx][1], map:texBody});
+const armMat = phong({color:SKINS[skinIdx][1], map:texArm});
+const greyMat = phong({map:pixelTex(150,185,4,1,1)});
+const edgeMat = phong({color:0x26262a});
+const whiteMat = new THREE.MeshBasicMaterial({color:0xffffff}), blackMat = new THREE.MeshBasicMaterial({color:0x000000});
+function setSkin(i){
+  skinIdx = i; darkMat.color.setHex(SKINS[i][1]); armMat.color.setHex(SKINS[i][1]);
+  try{ localStorage.setItem('skinIdx', String(i)); }catch(e){}
+  drawPC();
+}
+
+// ---------- Boxes / maps ----------
+let boxes = [], hubBoxes = [], mapBoxes = [], ctxList = hubBoxes, ctxGroup = scene;
+function addBox(cx, cz, w, d, h, y0=0, color=0x8d9096){
+  ctxList.push({min:V3(cx-w/2,y0,cz-d/2), max:V3(cx+w/2,y0+h,cz+d/2)});
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshLambertMaterial({color}));
+  m.position.set(cx, y0+h/2, cz); ctxGroup.add(m);
+  m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({color:0x3e4146})));
+}
+const MAPS = {
+  arena:{label:'Grey Arena', sky:0x70747a, build(){
+    addBox(0,0,80,80,5,-5,0x9a9da2);
+    const grid = new THREE.GridHelper(80,80,0x6b6e73,0x85888d); grid.position.y = 0.01; ctxGroup.add(grid);
+    addBox(0,-41,84,2,16,0,0x7d8086); addBox(0,41,84,2,16,0,0x7d8086); addBox(-41,0,2,80,16,0,0x7d8086); addBox(41,0,2,80,16,0,0x7d8086);
+    addBox(0,-14,8,2,11,0,0x868a90);
+    addBox(-2.5,-26,2,10,13,0,0x868a90); addBox(2.5,-26,2,10,13,0,0x868a90);
+    for(let i=0;i<6;i++) addBox(-22+i*3.2,-8,3,5,1.2+i*1.4,0,0x8f9298);
+    addBox(18,-18,9,9,0.8,7,0xa0a3a8); addBox(18,-18,1.6,1.6,7,0,0x80838a);
+    addBox(26,-6,3,3,5,0,0x8a8d93); addBox(30,-10,3,3,8,0,0x8a8d93); addBox(26,-14,3,3,11,0,0x8a8d93);
+    for(let x=-20;x<=20;x+=8) for(let z=10;z<=30;z+=8) addBox(x,z,1.4,1.4,3+((x+z+80)%5)*1.5,0,0x84878d);
+  }},
+  forest:{label:'Treehouse', sky:0x86b6e6, build(){
+    addBox(0,0,80,80,5,-5,0x5f7f46);
+    for(const [x,z,w,d] of [[0,-41,84,2],[0,41,84,2],[-41,0,2,80],[41,0,2,80]]) addBox(x,z,w,d,24,0,0x7a746b);
+    const T = [[-14,-10,16],[0,-10,20],[14,-10,16],[-14,-28,18],[0,-28,22],[14,-28,18]];
+    for(const [x,z,h] of T){
+      addBox(x,z,2.4,2.4,h,0,0x6b4a2f); addBox(x,z,8,8,0.5,5,0xb5793f); addBox(x,z,6,6,1.2,h,0x3f7a3a);
+      addBox(x+5.5,z+2,2.2,2.2,1.6,0,0x8a847b); addBox(x+8,z-1,2.2,2.2,3.2,0,0x8a847b);
+    }
+    addBox(-7,-10,6,1.6,0.3,5.1,0xb5793f); addBox(7,-10,6,1.6,0.3,5.1,0xb5793f);
+    addBox(-14,-19,1.6,10,0.3,5.1,0xb5793f); addBox(0,-19,1.6,10,0.3,5.1,0xb5793f); addBox(14,-19,1.6,10,0.3,5.1,0xb5793f);
+    addBox(0,-10,5,5,0.5,10,0xb5793f); addBox(0,-28,5,5,0.5,12,0xb5793f);
+    addBox(-8,4,2.5,2,1.4,0,0x8a847b); addBox(-12,8,2,2,2.6,0,0x8a847b);
+  }}
+};
+
+// ---------- Hub: table with PC (skins + map teleport), sign ----------
+const TX = 3.2, TZ = 5.5;
+addBox(TX, TZ, 1.8, 0.8, 0.06, 0.78, 0x6b5a45);
+for(const dx of [-0.8,0.8]) for(const dz of [-0.32,0.32]) addBox(TX+dx, TZ+dz, 0.07, 0.07, 0.78, 0, 0x5a4b3a);
+function deco(w,h,d,x,y,z,color){ const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshLambertMaterial({color})); m.position.set(x,y,z); scene.add(m); }
+deco(0.76,0.5,0.04, TX,1.2,TZ-0.05, 0x202226); deco(0.1,0.12,0.08, TX,0.9,TZ-0.05, 0x2a2c30);
+deco(0.2,0.45,0.4, TX+0.7,1.065,TZ-0.05, 0x2a2c30); deco(0.5,0.02,0.16, TX-0.05,0.85,TZ+0.18, 0x2a2c30);
+const pcCanvas = document.createElement('canvas'); pcCanvas.width = 512; pcCanvas.height = 320;
+const pcTex = new THREE.CanvasTexture(pcCanvas);
+const pcBtns = [];
+function drawPC(){
+  const g = pcCanvas.getContext('2d'); pcBtns.length = 0;
+  g.fillStyle = '#14171c'; g.fillRect(0,0,512,320); g.textAlign = 'center';
+  g.fillStyle = '#e6e6ea'; g.font = 'bold 28px sans-serif'; g.fillText('SKIN & MAP PC', 256, 34);
+  g.font = '17px sans-serif'; g.fillStyle = '#a4a6ad'; g.fillText('Skin: ' + SKINS[skinIdx][0], 256, 58);
+  SKINS.forEach((sk,i)=>{
+    const x = 24 + (i%5)*96, y = 68 + Math.floor(i/5)*58;
+    g.fillStyle = '#' + sk[1].toString(16).padStart(6,'0'); g.fillRect(x,y,80,50);
+    g.strokeStyle = '#5a5e66'; g.lineWidth = 2; g.strokeRect(x,y,80,50);
+    if(i === skinIdx){ g.strokeStyle = '#ffffff'; g.lineWidth = 5; g.strokeRect(x-3,y-3,86,56); }
+    pcBtns.push({x,y,w:80,h:50,fn:()=>{ if(i !== skinIdx) setSkin(i); }});
+  });
+  g.fillStyle = '#a4a6ad'; g.fillText('Teleport to another map', 256, 200);
+  Object.keys(MAPS).forEach((id,k)=>{
+    const x = 24 + k*240, y = 212, on = id === curMap;
+    g.fillStyle = on ? '#4b8f5a' : '#2d3139'; g.fillRect(x,y,224,54);
+    g.strokeStyle = on ? '#ffffff' : '#5a5e66'; g.lineWidth = on ? 4 : 2; g.strokeRect(x,y,224,54);
+    g.fillStyle = '#ffffff'; g.font = 'bold 22px sans-serif'; g.fillText(MAPS[id].label + (on ? ' (here)' : ''), x+112, y+34);
+    pcBtns.push({x,y,w:224,h:54,fn:()=>{ if(id !== curMap) loadMap(id); }});
+  });
+  g.font = '16px sans-serif'; g.fillStyle = '#a4a6ad';
+  g.fillText('Players online: ' + (remotes.size + 1) + '   |   ' + netLabel, 256, 298);
+  pcTex.needsUpdate = true;
+}
+const SCR = {x:TX, y:1.2, z:TZ-0.03, w:0.68, h:0.42};
+const pcScreen = new THREE.Mesh(new THREE.PlaneGeometry(SCR.w, SCR.h), new THREE.MeshBasicMaterial({map:pcTex}));
+pcScreen.position.set(SCR.x, SCR.y, SCR.z); scene.add(pcScreen);
+let pcCool = 0;
+function updatePC(dt){ // poke a button on the screen with a hand
+  pcCool -= dt; if(pcCool > 0) return;
+  for(const h of hands){
+    if(!h.ctrl.visible) continue;
+    const p = h.local.clone().add(rig.position);
+    if(Math.abs(p.z - SCR.z) < 0.22 && Math.abs(p.x - SCR.x) < SCR.w/2 && Math.abs(p.y - SCR.y) < SCR.h/2){
+      const cx = (p.x - (SCR.x - SCR.w/2)) / SCR.w * 512, cy = (SCR.y + SCR.h/2 - p.y) / SCR.h * 320;
+      for(const b of pcBtns) if(cx >= b.x && cx <= b.x+b.w && cy >= b.y && cy <= b.y+b.h){ b.fn(); pcCool = 0.5; return; }
+    }
+  }
+}
+(function(){
+  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = '#202226'; g.fillRect(0,0,512,256);
+  g.fillStyle = '#e6e6ea'; g.font = 'bold 44px sans-serif'; g.textAlign = 'center'; g.fillText('GORILLA CLIMB',256,80);
+  g.font = '28px sans-serif'; g.fillText('Stick = move, swing arms = run',256,140); g.fillText('Grip = climb, A = jump',256,185);
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(4,2), new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(c)}));
+  s.position.set(0,2.4,-3); scene.add(s);
+})();
+
+// ---------- Gorilla character (low-poly, like the model sheet) ----------
+function makeHand(mat){
+  const g = new THREE.Group(), p = new THREE.Group(); p.rotation.x = HAND_TILT; g.add(p);
+  g.userData.fingers = [];
+  const box = (w,h,d,x,y,z,par)=>{ const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), mat); m.position.set(x,y,z); par.add(m); };
+  box(0.1,0.035,0.11,0,0,-0.03,p);                                           // palm
+  const fin = (w,len,x,ry)=>{ const pv = new THREE.Group(); pv.position.set(x,0,-0.085); pv.rotation.y = ry; box(w,w*0.9,len,0,0,-len/2,pv); p.add(pv); g.userData.fingers.push(pv); };
+  fin(0.024,0.1,-0.036,0.12); fin(0.026,0.115,-0.012,0.04); fin(0.026,0.11,0.014,-0.04); fin(0.022,0.09,0.038,-0.12);
+  const th = new THREE.Group(); th.position.set(0.05,0,-0.04); th.rotation.y = -0.75; box(0.03,0.028,0.085,0,0,-0.0425,th); p.add(th); g.userData.thumb = th;
+  return g;
+}
+function limbMesh(rT, rB, mat, parent){ const m = new THREE.Mesh(new THREE.CylinderGeometry(rT,rB,1,7,1), mat); parent.add(m); return m; }
+function setLimb(m, a, b){
+  const d = new THREE.Vector3().subVectors(b,a), l = d.length(); m.visible = l > 0.02; if(!m.visible) return;
+  m.position.copy(a).addScaledVector(d,0.5); m.scale.y = l; m.quaternion.setFromUnitVectors(UP, d.normalize());
+}
+function buildGorilla(skin, arm, hideHead){
+  const g = {root:new THREE.Group(), arms:[], legs:[], feet:[]};
+  const mk = (geo, mat, par, x=0, y=0, z=0)=>{ const m = new THREE.Mesh(geo, mat); m.position.set(x,y,z); par.add(m); return m; };
+  const plane = (r, mat, par, x, y, z)=>{ const m = mk(new THREE.CircleGeometry(r,14), mat, par, x, y, z); m.rotation.y = Math.PI; return m; };
+  // head (origin = eye position, faces -z)
+  g.head = new THREE.Group(); g.root.add(g.head); g.head.visible = !hideHead;
+  const hm = mk(new THREE.IcosahedronGeometry(0.25,1), skin, g.head, 0, 0.02, 0.1); hm.scale.set(1.05,0.95,1);
+  mk(new THREE.IcosahedronGeometry(0.1,0), skin, g.head, 0, 0.2, 0.08).scale.set(1.2,0.8,1.6);           // crest
+  const face = new THREE.Group(); face.position.set(0,0,-0.158); g.head.add(face);
+  const brow = mk(new THREE.BoxGeometry(0.34,0.07,0.04), skin, face, 0, 0.085, 0.004);
+  for(const x of [-0.085,0.085]){
+    plane(0.07,blackMat,face,x,0.035,-0.002); plane(0.057,whiteMat,face,x,0.035,-0.004); plane(0.028,blackMat,face,x,0.035,-0.006);
+  }
+  const mz = mk(new THREE.IcosahedronGeometry(0.105,1), greyMat, face, 0, -0.075, 0.015); mz.scale.set(1.1,0.85,0.55);
+  mk(new THREE.PlaneGeometry(0.075,0.014), blackMat, face, 0, -0.105, -0.034).rotation.y = Math.PI;
+  for(const x of [-0.02,0.02]) mk(new THREE.PlaneGeometry(0.014,0.014), blackMat, face, x, -0.06, -0.044).rotation.y = Math.PI;
+  // body
+  g.body = new THREE.Group(); g.root.add(g.body);
+  mk(new THREE.IcosahedronGeometry(0.3,1), skin, g.body).scale.set(1.15,1.35,0.85);
+  mk(new THREE.BoxGeometry(0.34,0.46,0.02), edgeMat, g.body, 0, 0.02, -0.262);                              // chest border
+  mk(new THREE.BoxGeometry(0.29,0.4,0.02), greyMat, g.body, 0, 0.02, -0.272);                               // chest patch
+  for(const sd of [-1,1]){
+    const a = {sh:mk(new THREE.IcosahedronGeometry(0.12,0), skin, g.root), upper:limbMesh(0.075,0.11,arm,g.root), fore:limbMesh(0.05,0.075,arm,g.root), hand:makeHand(skin)};
+    g.root.add(a.hand); g.arms.push(a);
+    g.legs.push(limbMesh(0.09,0.14,arm,g.root)); g.feet.push(mk(new THREE.BoxGeometry(0.17,0.09,0.28), skin, g.root));
+  }
+  return g;
+}
+function elbowFor(S, Hh, L, pole){
+  const d = new THREE.Vector3().subVectors(Hh,S), dist = d.length(), dir = d.clone().normalize();
+  if(dist >= 2*L*0.995) return S.clone().addScaledVector(dir, dist/2);
+  const hh = Math.sqrt(L*L - dist*dist/4);
+  const p = pole.clone().addScaledVector(dir, -pole.dot(dir)); if(p.lengthSq() < 1e-6) p.set(0,-1,0); p.normalize();
+  return S.clone().addScaledVector(dir, dist/2).addScaledVector(p, hh);
+}
+// hs = [{p:Vector3, q:Quaternion, curl:0..1, vis:bool}, x2]
+function poseGorilla(g, head, headQ, hs, floorY){
+  const f = V3(0,0,-1).applyQuaternion(headQ); f.y = 0; if(f.lengthSq() < 1e-4) f.set(0,0,-1); f.normalize();
+  const r = V3(-f.z,0,f.x), yaw = Math.atan2(-f.x,-f.z);
+  g.head.position.copy(head); g.head.quaternion.copy(headQ);
+  g.body.position.copy(head).addScaledVector(f,-0.07); g.body.position.y = head.y - 0.5; g.body.rotation.set(0,yaw,0);
+  const order = [0,1].sort((a,b)=> hs[a].p.clone().sub(head).dot(r) - hs[b].p.clone().sub(head).dot(r));
+  for(let i=0;i<2;i++){
+    const sd = i ? 1 : -1, hd = hs[order[i]], a = g.arms[i];
+    const S = g.body.position.clone().addScaledVector(r,0.3*sd); S.y += 0.2; a.sh.position.copy(S);
+    // legs
+    const hip = g.body.position.clone().addScaledVector(r,0.17*sd); hip.y -= 0.4;
+    const foot = V3(hip.x + f.x*0.06, floorY + 0.06, hip.z + f.z*0.06);
+    setLimb(g.legs[i], hip, foot); g.feet[i].position.set(foot.x, floorY+0.045, foot.z); g.feet[i].rotation.y = yaw;
+    const show = hd.vis !== false; a.hand.visible = show;
+    if(!show){ a.upper.visible = a.fore.visible = false; continue; }
+    const pole = V3(0,-1,0).addScaledVector(r,0.7*sd).addScaledVector(f,-0.4);
+    const E = elbowFor(S, hd.p, 0.46, pole);
+    setLimb(a.upper,S,E); setLimb(a.fore,E,hd.p);
+    a.hand.position.copy(hd.p); a.hand.quaternion.copy(hd.q); a.hand.scale.set(-sd*1.15,1.15,1.15);
+    const c = hd.curl || 0;
+    for(const fp of a.hand.userData.fingers) fp.rotation.x = -1.35*c;
+    a.hand.userData.thumb.rotation.x = -0.9*c;
+  }
+}
+// statue near the spawn (visible in the menu preview)
+const statue = buildGorilla(darkMat, armMat, false); scene.add(statue.root);
+(function(){
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0,Math.PI,0));
+  poseGorilla(statue, V3(0,1.9,4), q, [{p:V3(-0.5,0.85,4.3),q,curl:0},{p:V3(0.5,0.85,4.3),q,curl:0}], 0);
+})();
+const me = buildGorilla(darkMat, armMat, true); scene.add(me.root); me.root.visible = false;
+
+// ---------- Collision ----------
+function resolve(p, r, out){
+  let hit = false; out.copy(p);
+  for(const b of boxes){
+    const cx = Math.max(b.min.x, Math.min(out.x, b.max.x)), cy = Math.max(b.min.y, Math.min(out.y, b.max.y)), cz = Math.max(b.min.z, Math.min(out.z, b.max.z));
+    const dx = out.x-cx, dy = out.y-cy, dz = out.z-cz, d2 = dx*dx+dy*dy+dz*dz;
+    if(d2 > r*r) continue;
+    hit = true;
+    if(d2 > 1e-8){ const d = Math.sqrt(d2), k = (r-d)/d; out.x+=dx*k; out.y+=dy*k; out.z+=dz*k; }
+    else {
+      const o = [out.x-b.min.x, b.max.x-out.x, out.y-b.min.y, b.max.y-out.y, out.z-b.min.z, b.max.z-out.z];
+      let i = 0; for(let j=1;j<6;j++) if(o[j]<o[i]) i=j;
+      const dist = o[i]+r;
+      if(i===0) out.x-=dist; else if(i===1) out.x+=dist; else if(i===2) out.y-=dist; else if(i===3) out.y+=dist; else if(i===4) out.z-=dist; else out.z+=dist;
+    }
+  }
+  return hit;
+}
+// nearest surface point within maxD (for easy grabbing); out sits just off the surface
+function grabPoint(p, maxD, out){
+  let best = 1e9, bx = null;
+  for(const b of boxes){
+    const cx = Math.max(b.min.x, Math.min(p.x, b.max.x)), cy = Math.max(b.min.y, Math.min(p.y, b.max.y)), cz = Math.max(b.min.z, Math.min(p.z, b.max.z));
+    const dx = p.x-cx, dy = p.y-cy, dz = p.z-cz, d2 = dx*dx+dy*dy+dz*dz;
+    if(d2 < 1e-10) return resolve(p, 0.05, out);
+    if(d2 < best){ best = d2; bx = [cx,cy,cz,dx,dy,dz]; }
+  }
+  if(!bx || best > maxD*maxD) return false;
+  const d = Math.sqrt(best); out.set(bx[0]+bx[3]/d*0.05, bx[1]+bx[4]/d*0.05, bx[2]+bx[5]/d*0.05); return true;
+}
+
+// ---------- Player state ----------
+const hands = [0,1].map(i => {
+  const ctrl = renderer.xr.getController(i); rig.add(ctrl);
+  const h = {ctrl, sq:false, sel:false, grab:false, curl:0, hasPrev:false, swing:0, rawPrev:V3(0,0,0),
+    anchor:V3(0,0,0), grabLocal:V3(0,0,0), local:V3(0,0,0), world:V3(0,0,0), vpos:V3(0,0,0), vq:new THREE.Quaternion()};
+  ctrl.addEventListener('squeezestart', ()=>h.sq=true);  ctrl.addEventListener('squeezeend', ()=>h.sq=false);
+  ctrl.addEventListener('selectstart',  ()=>h.sel=true); ctrl.addEventListener('selectend',  ()=>h.sel=false);
+  return h;
+});
+const vel = V3(0,0,0), flingV = V3(0,0,0), prevRig = V3(0,0,0);
+const A = V3(0,0,0), B = V3(0,0,0), C = V3(0,0,0);
+let grabIdx = -1, onGround = false, grabCool = 0;
+
+function readInput(){
+  const out = {x:0, y:0, jump:false};
+  const sess = renderer.xr.getSession && renderer.xr.getSession();
+  if(!sess) return out;
+  for(const src of sess.inputSources){
+    const gp = src.gamepad; if(!gp) continue;
+    if(src.handedness === 'left'){
+      const ax = gp.axes, useA = Math.hypot(ax[2]||0, ax[3]||0) >= Math.hypot(ax[0]||0, ax[1]||0);
+      out.x = useA ? (ax[2]||0) : (ax[0]||0); out.y = useA ? (ax[3]||0) : (ax[1]||0);
+    } else if(src.handedness === 'right'){
+      if((gp.buttons[4] && gp.buttons[4].pressed) || (gp.buttons[5] && gp.buttons[5].pressed)) out.jump = true;
+    }
+  }
+  return out;
+}
+function respawn(){
+  rig.position.set(0,0,8); vel.set(0,0,0); grabIdx = -1;
+  hands.forEach(h=>{ h.grab = false; h.hasPrev = false; });
+}
+let mapGroup = null, curMap = 'arena';
+function loadMap(id){
+  if(mapGroup){ scene.remove(mapGroup); mapGroup.traverse(o=>{ if(o.geometry) o.geometry.dispose(); }); }
+  mapGroup = new THREE.Group(); scene.add(mapGroup);
+  mapBoxes = []; ctxList = mapBoxes; ctxGroup = mapGroup;
+  MAPS[id].build();
+  boxes = hubBoxes.concat(mapBoxes);
+  scene.background.setHex(MAPS[id].sky); scene.fog.color.setHex(MAPS[id].sky);
+  curMap = id; respawn(); drawPC();
+}
+
+function step(dt){
+  const H = camera.position;
+  prevRig.copy(rig.position); grabCool -= dt;
+  const inp = readInput();
+  for(const h of hands){
+    h.local.copy(h.ctrl.position).sub(H).multiplyScalar(REACH).add(H);
+    h.world.copy(h.local).add(rig.position);
+    if(h.ctrl.visible){ // arm swing speed relative to the head
+      A.copy(h.ctrl.position).sub(H);
+      if(h.hasPrev) h.swing += (A.distanceTo(h.rawPrev)/dt - h.swing) * (1 - Math.exp(-dt*14));
+      h.rawPrev.copy(A); h.hasPrev = true;
+    }
+  }
+  hands.forEach((h,i)=>{ // release grabs
+    if(h.grab && !(h.sq||h.sel)){
+      h.grab = false;
+      if(grabIdx===i){
+        grabIdx = -1; vel.copy(flingV).clampLength(0,MAXV);
+        const j = hands.findIndex(o=>o.grab);
+        if(j>=0){ grabIdx = j; hands[j].anchor.copy(hands[j].world); hands[j].grabLocal.copy(hands[j].local); }
+      }
+    }
+  });
+  if(grabCool <= 0) hands.forEach((h,i)=>{ // start grabs: any wall within reach
+    if(h.ctrl.visible && (h.sq||h.sel) && !h.grab && grabPoint(h.world, GRAB_RANGE, B)){
+      h.grab = true; h.anchor.copy(B); h.grabLocal.copy(h.local); grabIdx = i;
+    }
+  });
+  if(grabIdx >= 0 && inp.jump){ // jump off the wall
+    hands.forEach(h=>{ h.grab = false; }); grabIdx = -1; grabCool = 0.35;
+    vel.copy(flingV).clampLength(0,MAXV); vel.y = Math.max(vel.y, JUMP_V*0.85);
+  }
+  if(grabIdx >= 0){ // climbing: the grabbing hand stays on the wall, the body moves (pull gain makes it easier)
+    const h = hands[grabIdx];
+    rig.position.copy(h.anchor).sub(h.grabLocal).addScaledVector(A.copy(h.local).sub(h.grabLocal), -CLIMB_GAIN);
+    vel.set(0,0,0);
+    flingV.lerp(A.copy(rig.position).sub(prevRig).divideScalar(dt), 0.35);
+  } else {
+    const f = V3(0,0,-1).applyQuaternion(camera.quaternion); f.y = 0;
+    if(f.lengthSq() < 1e-4) f.set(0,0,-1); f.normalize();
+    const r = V3(-f.z,0,f.x);
+    let mx = inp.x, my = inp.y; const mag0 = Math.hypot(mx,my);
+    if(mag0 < 0.15){ mx = 0; my = 0; }
+    const mag = Math.min(1, mag0);
+    const swing = (hands[0].swing + hands[1].swing) / 2;
+    // the faster you swing your arms, the faster you run (up to RUN_MAX)
+    const speed = WALK + Math.min(Math.max((swing - SWING_MIN)/(SWING_MAX - SWING_MIN), 0), 1) * (RUN_MAX - WALK);
+    const target = V3(0,0,0).addScaledVector(f, -my).addScaledVector(r, mx);
+    if(target.lengthSq() > 1e-6) target.normalize().multiplyScalar(mag * speed);
+    const k = 1 - Math.exp(-dt * (onGround ? 16 : 2));
+    vel.x += (target.x - vel.x) * k; vel.z += (target.z - vel.z) * k;
+    const hv = Math.hypot(vel.x, vel.z); if(hv > MAXV){ vel.x *= MAXV/hv; vel.z *= MAXV/hv; }
+    if(inp.jump && onGround){ vel.y = JUMP_V; onGround = false; }
+    vel.y -= 9.8*dt;
+    rig.position.addScaledVector(vel, dt);
+  }
+  let grounded = false; // body collision (head, chest, feet)
+  for(let it=0; it<2; it++){
+    const head = C.copy(H).add(rig.position);
+    const pts = [[head.x,head.y,head.z,0.18],[head.x,head.y-0.45,head.z,0.2],[head.x,rig.position.y+0.3,head.z,0.3]];
+    for(const q of pts){
+      A.set(q[0],q[1],q[2]);
+      if(resolve(A, q[3], B)){
+        const p = B.sub(A); rig.position.add(p);
+        const n = p.clone().normalize(), vn = vel.dot(n);
+        if(vn < 0) vel.addScaledVector(n, -vn);
+        if(n.y > 0.5) grounded = true;
+      }
+    }
+  }
+  if(rig.position.y < 0){ rig.position.y = 0; if(vel.y<0) vel.y = 0; grounded = true; }
+  onGround = grounded;
+}
+
+function updateVisuals(){
+  me.root.visible = true;
+  const head = camera.position.clone().add(rig.position);
+  const hs = hands.map((h,i)=>{
+    const vis = h.ctrl.visible; let p;
+    if(vis){
+      if(h.grab) p = h.anchor.clone();
+      else { p = h.local.clone().add(rig.position); if(resolve(p, HAND_R, B)) p.copy(B); }
+    } else p = head.clone().add(V3(i?0.3:-0.3,-0.7,-0.1));
+    h.curl += (((h.sq||h.sel) ? 1 : 0) - h.curl) * 0.4;
+    h.vpos.copy(p); h.vq.copy(h.ctrl.quaternion);
+    return {p, q:h.ctrl.quaternion, curl:h.curl, vis};
+  });
+  poseGorilla(me, head, camera.quaternion, hs, rig.position.y);
+}
+
+// ---------- Multiplayer (peer-to-peer via PeerJS, no server of my own) ----------
+const ROOM = (location.hash.slice(1) || 'lobby').replace(/[^a-z0-9-]/gi,'').toLowerCase() || 'lobby';
+const HOST_ID = 'gcvr-' + ROOM;
+let peer = null, isHost = false, myId = 'p' + Math.random().toString(36).slice(2,8), netLabel = 'offline';
+const conns = new Map(), remotes = new Map();
+const msgEl = document.getElementById('msg');
+function setNet(t){ netLabel = t; msgEl.textContent = 'Online: ' + t; drawPC(); }
+function makeRemote(id, ci){
+  const col = (SKINS[ci] || SKINS[0])[1];
+  const skin = phong({color:col, map:texBody});
+  const arm = phong({color:col, map:texArm});
+  const g = buildGorilla(skin, arm, false); scene.add(g.root);
+  return {g, skin, arm, c:ci, last:performance.now(), tgt:null, hp:V3(0,0,0), hq:new THREE.Quaternion(),
+    hs:[{p:V3(0,0,0),q:new THREE.Quaternion(),curl:0,vis:true},{p:V3(0,0,0),q:new THREE.Quaternion(),curl:0,vis:true}], init:false};
+}
+function removeRemote(id){
+  const r = remotes.get(id); if(!r) return;
+  scene.remove(r.g.root); remotes.delete(id); drawPC();
+}
+function onNetData(c, d){
+  if(!d || d.t !== 's' || d.id === myId) return;
+  let r = remotes.get(d.id);
+  if(!r){ r = makeRemote(d.id, d.c); remotes.set(d.id, r); drawPC(); }
+  if(r.c !== d.c){ r.c = d.c; const col = (SKINS[d.c] || SKINS[0])[1]; r.skin.color.setHex(col); r.arm.color.setHex(col); }
+  r.last = performance.now(); r.tgt = d;
+  if(isHost) for(const [pid,cc] of conns) if(pid !== c.peer && cc.open) cc.send(d);
+}
+function setupConn(c){
+  c.on('open', ()=>{ conns.set(c.peer, c); setNet((isHost ? 'hosting ' : 'joined ') + ROOM); });
+  c.on('data', d=>onNetData(c, d));
+  c.on('close', ()=>{
+    conns.delete(c.peer); removeRemote(c.peer);
+    if(!isHost){ remotes.forEach((_,id)=>removeRemote(id)); setTimeout(startNet, 500 + Math.random()*1500); } // host left: try to take over
+  });
+}
+function joinAsClient(){
+  try{
+    peer = new Peer();
+    peer.on('open', id=>{ myId = id; setupConn(peer.connect(HOST_ID, {reliable:false})); });
+    peer.on('error', e=>setNet('unavailable (' + e.type + ')'));
+  }catch(e){ setNet('unavailable'); }
+}
+function startNet(){
+  if(typeof Peer === 'undefined'){ setNet('offline'); return; }
+  try{ if(peer) peer.destroy(); }catch(e){}
+  isHost = false; myId = 'p' + Math.random().toString(36).slice(2,8);
+  try{
+    peer = new Peer(HOST_ID);
+    peer.on('open', ()=>{ isHost = true; myId = HOST_ID; setNet('hosting ' + ROOM); });
+    peer.on('connection', setupConn);
+    peer.on('error', e=>{
+      if(e.type === 'unavailable-id'){ try{ peer.destroy(); }catch(x){} joinAsClient(); }
+      else setNet('unavailable (' + e.type + ')');
+    });
+  }catch(e){ setNet('unavailable'); }
+}
+const pk = (v,q)=>[v.x,v.y,v.z,q.x,q.y,q.z,q.w].map(n=>Math.round(n*1000)/1000);
+function sendState(){
+  if(!conns.size) return;
+  const msg = {t:'s', id:myId, m:curMap, c:skinIdx, y:Math.round(rig.position.y*1000)/1000,
+    h:pk(camera.position.clone().add(rig.position), camera.quaternion),
+    a:hands.map(h=>pk(h.vpos, h.vq)), k:hands.map(h=>Math.round(h.curl*100)/100), v:hands.map(h=>h.ctrl.visible?1:0)};
+  for(const c of conns.values()) if(c.open) c.send(msg);
+}
+function updateRemotes(dt){
+  const now = performance.now();
+  for(const [id,r] of remotes){
+    if(now - r.last > 4000){ removeRemote(id); continue; }
+    const d = r.tgt; if(!d) continue;
+    r.g.root.visible = d.m === curMap; if(!r.g.root.visible) continue;
+    const k = r.init ? 1 - Math.exp(-dt*14) : 1; r.init = true;
+    const tp = V3(d.h[0],d.h[1],d.h[2]), tq = new THREE.Quaternion(d.h[3],d.h[4],d.h[5],d.h[6]);
+    r.hp.lerp(tp,k); r.hq.slerp(tq,k);
+    for(let i=0;i<2;i++){
+      const a = d.a[i], s = r.hs[i];
+      s.p.lerp(V3(a[0],a[1],a[2]),k); s.q.slerp(new THREE.Quaternion(a[3],a[4],a[5],a[6]),k);
+      s.curl += (d.k[i] - s.curl)*k; s.vis = !!d.v[i];
+    }
+    poseGorilla(r.g, r.hp, r.hq, r.hs, d.y);
+  }
+}
+
+// ---------- Loop ----------
+const clock = new THREE.Clock(); let t = 0, netT = 0;
+renderer.xr.addEventListener('sessionstart', respawn);
+renderer.setAnimationLoop(()=>{
+  const dt = Math.min(clock.getDelta(), 0.05) || 0.011;
+  if(renderer.xr.isPresenting){
+    step(dt); updatePC(dt); updateVisuals();
+    netT += dt; if(netT > 0.066){ netT = 0; sendState(); }
+  } else { // menu preview: fly around the gorilla
+    t += dt*0.3; rig.position.set(0,0,0); me.root.visible = false;
+    camera.position.set(Math.sin(t)*4.2, 1.6, 4+Math.cos(t)*4.2); camera.lookAt(0,1.1,4);
+  }
+  updateRemotes(dt);
+  renderer.render(scene, camera);
+});
+addEventListener('resize', ()=>{ camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// ---------- Enter VR ----------
+const ui = document.getElementById('ui'), btn = document.getElementById('enter');
+if(navigator.xr){
+  navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
+    if(ok){ btn.disabled = false; btn.textContent = 'Enter VR'; }
+    else { btn.textContent = 'VR not available'; }
+  }).catch(()=>{ btn.textContent = 'VR not available'; });
+} else { btn.textContent = 'VR not available'; }
+btn.onclick = async ()=>{
+  try{
+    const configs = [{optionalFeatures:['local-floor']}, {}];
+    let s = null, lastErr = null;
+    for(const cfg of configs){ try{ s = await navigator.xr.requestSession('immersive-vr', cfg); break; }catch(err){ lastErr = err; } }
+    if(!s) throw lastErr || new Error('no session');
+    let floor = true; try{ await s.requestReferenceSpace('local-floor'); }catch(err){ floor = false; }
+    renderer.xr.setReferenceSpaceType(floor ? 'local-floor' : 'local');
+    await renderer.xr.setSession(s);
+    ui.style.display = 'none';
+    s.addEventListener('end', ()=>{ ui.style.display = 'flex'; });
+  }catch(e){ msgEl.textContent = 'Could not start VR: ' + e.message; }
+};
+
+loadMap('arena');
+startNet();
+</script>
+</body>
+</html>
