@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gorilla Climb VR</title>
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#101114;--fg:#ececee;--muted:#a4a6ad;--btn:#d8d8de;--btnfg:#15161a}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:14px;text-align:center;padding:24px 24px 40px;background:linear-gradient(to bottom,rgba(16,17,20,0) 35%,rgba(16,17,20,.92))}
+h1{margin:0;font-size:2rem}
+p{margin:0;max-width:36rem;color:var(--muted);line-height:1.5}
+button{font:inherit;font-weight:600;font-size:1.2rem;padding:14px 32px;border:0;border-radius:12px;background:var(--btn);color:var(--btnfg);cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>Gorilla Climb VR</h1>
+  <p>Open this page in the Meta Quest Browser, then tap Enter VR. Move with the left thumbstick. Swing your arms like you’re running to go faster. Press A on the right controller to jump. Squeeze the grip (or pull the trigger) while your hand touches a wall to grab it and climb. Touch the screen of the PC on the table near the start to change your skin colour.</p>
+  <button id="enter" disabled>Checking VR…</button>
+  <p id="msg"></p>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const THREE = window.THREE;
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x70747a);
+scene.fog = new THREE.Fog(0x70747a, 25, 90);
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 200);
+const rig = new THREE.Group();
+rig.add(camera); scene.add(rig);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x555560, 0.95));
+const sun = new THREE.DirectionalLight(0xffffff, 0.6); sun.position.set(10,30,5); scene.add(sun);
+
+// ---------- Map ----------
+const boxes = [];
+function addBox(cx, cz, w, d, h, y0=0, color=0x8d9096){
+  boxes.push({min:new THREE.Vector3(cx-w/2,y0,cz-d/2), max:new THREE.Vector3(cx+w/2,y0+h,cz+d/2)});
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshLambertMaterial({color}));
+  m.position.set(cx, y0+h/2, cz); scene.add(m);
+  m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({color:0x4a4d52})));
+}
+addBox(0,0,80,80,5,-5,0x9a9da2);                       // floor
+const grid = new THREE.GridHelper(80,80,0x6b6e73,0x85888d); grid.position.y = 0.01; scene.add(grid);
+addBox(0,-41,84,2,16,0,0x7d8086); addBox(0,41,84,2,16,0,0x7d8086);   // outer walls
+addBox(-41,0,2,80,16,0,0x7d8086); addBox(41,0,2,80,16,0,0x7d8086);
+addBox(0,-14,8,2,11,0,0x868a90);                       // climbing wall
+addBox(-2.5,-26,2,10,13,0,0x868a90); addBox(2.5,-26,2,10,13,0,0x868a90); // wall-climb chimney
+for(let i=0;i<6;i++) addBox(-22+i*3.2,-8,3,5,1.2+i*1.4,0,0x8f9298);      // staircase blocks
+addBox(18,-18,9,9,0.8,7,0xa0a3a8); addBox(18,-18,1.6,1.6,7,0,0x80838a);  // high platform on pillar
+addBox(26,-6,3,3,5,0,0x8a8d93); addBox(30,-10,3,3,8,0,0x8a8d93); addBox(26,-14,3,3,11,0,0x8a8d93);
+for(let x=-20;x<=20;x+=8) for(let z=10;z<=30;z+=8) addBox(x,z,1.4,1.4,3+((x+z+80)%5)*1.5,0,0x84878d); // pillar field
+
+// sign at spawn
+(function(){
+  const c = document.createElement('canvas'); c.width=512; c.height=256;
+  const g = c.getContext('2d'); g.fillStyle='#202226'; g.fillRect(0,0,512,256);
+  g.fillStyle='#e6e6ea'; g.font='bold 44px sans-serif'; g.textAlign='center';
+  g.fillText('GORILLA CLIMB',256,80);
+  g.font='28px sans-serif'; g.fillText('Stick = move, swing arms = run',256,140); g.fillText('Grip = climb, A = jump',256,185);
+  const s = new THREE.Mesh(new THREE.PlaneGeometry(4,2), new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(c)}));
+  s.position.set(0,2.4,-3); s.rotation.y = 0; scene.add(s);
+})();
+
+// ---------- Avatar (low-poly gorilla look) ----------
+function pixelTex(lo, hi, tint, rx, ry){
+  const c = document.createElement('canvas'); c.width = c.height = 16; const g = c.getContext('2d');
+  for(let y=0;y<16;y++) for(let x=0;x<16;x++){ const v = Math.floor(lo+Math.random()*(hi-lo)); g.fillStyle = 'rgb('+v+','+v+','+(v+tint)+')'; g.fillRect(x,y,1,1); }
+  const t = new THREE.CanvasTexture(c); t.magFilter = THREE.NearestFilter; t.minFilter = THREE.NearestFilter;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx,ry); return t;
+}
+const darkMat = new THREE.MeshLambertMaterial({color:0x3c3c42, map:pixelTex(170,235,0,1,1), flatShading:true});
+const armMat = new THREE.MeshLambertMaterial({color:0x3c3c42, map:pixelTex(170,235,0,2,6), flatShading:true});
+const greyMat = new THREE.MeshLambertMaterial({map:pixelTex(150,185,4,1,1), flatShading:true});
+const torso = new THREE.Group();
+torso.add(new THREE.Mesh(new THREE.BoxGeometry(0.46,0.58,0.28), darkMat));
+const chest = new THREE.Mesh(new THREE.PlaneGeometry(0.3,0.4), greyMat); chest.position.set(0,0,-0.142); torso.add(chest);
+scene.add(torso);
+
+function makeHand(){
+  const g = new THREE.Group();
+  g.userData.fingers = [];
+  const finger = (w, len, x, ry) => { const p = new THREE.Group(); p.position.set(x,0,-0.07); p.rotation.y = ry; const m = new THREE.Mesh(new THREE.BoxGeometry(w,w,len), darkMat); m.position.z = -len/2; p.add(m); g.add(p); g.userData.fingers.push(p); };
+  const thumb = () => { const p = new THREE.Group(); p.position.set(0.055,0,-0.03); p.rotation.y = -0.7; const m = new THREE.Mesh(new THREE.BoxGeometry(0.03,0.028,0.085), darkMat); m.position.z = -0.0425; p.add(m); g.add(p); g.userData.thumb = p; };
+  const add = (w,h,d,x,y,z,ry=0) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), darkMat); m.position.set(x,y,z); m.rotation.y = ry; g.add(m); };
+  add(0.11,0.04,0.12,0,0,-0.02);            // palm
+  add(0.06,0.045,0.1,0,0,0.08);             // wrist
+  finger(0.026,0.1,-0.04,0.1);   // fingers
+  finger(0.026,0.115,-0.012,0.03);
+  finger(0.026,0.11,0.018,-0.05);
+  finger(0.024,0.09,0.048,-0.12);
+  thumb(); // thumb
+  
+  scene.add(g); return g;
+}
+function makeArm(){
+  const geo = new THREE.CylinderGeometry(0.045,0.105,1,8,1); 
+  const m = new THREE.Mesh(geo, armMat); scene.add(m); return m;
+}
+
+// ---------- Table with a skin-colour PC ----------
+const SKINS = [['Gorilla grey',0x3c3c42],['Black',0x16161a],['Brown',0x5a3a22],['Teal',0x16a89c],['Blue',0x2f5fe0],
+  ['Red',0xd03a3a],['Green',0x3fae4a],['Purple',0x8b4fd8],['Orange',0xf08a24],['Pink',0xf06aa8]];
+let skinIdx = 0;
+try{ const sv = parseInt(localStorage.getItem('skinIdx')); if(sv >= 0 && sv < SKINS.length) skinIdx = sv; }catch(e){}
+function applySkin(){ darkMat.color.setHex(SKINS[skinIdx][1]); armMat.color.setHex(SKINS[skinIdx][1]); }
+applySkin();
+const TX = 3.2, TZ = 5.5;
+addBox(TX, TZ, 1.8, 0.8, 0.06, 0.78, 0x6b5a45);
+for(const dx of [-0.8,0.8]) for(const dz of [-0.32,0.32]) addBox(TX+dx, TZ+dz, 0.07, 0.07, 0.78, 0, 0x5a4b3a);
+function deco(w,h,d,x,y,z,color){ const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshLambertMaterial({color})); m.position.set(x,y,z); scene.add(m); }
+deco(0.76,0.5,0.04, TX,1.2,TZ-0.05, 0x202226);   // monitor
+deco(0.1,0.12,0.08, TX,0.9,TZ-0.05, 0x2a2c30);   // stand
+deco(0.2,0.45,0.4, TX+0.7,1.065,TZ-0.05, 0x2a2c30); // PC tower
+deco(0.5,0.02,0.16, TX-0.05,0.85,TZ+0.18, 0x2a2c30); // keyboard
+const pcCanvas = document.createElement('canvas'); pcCanvas.width = 512; pcCanvas.height = 320;
+const pcTex = new THREE.CanvasTexture(pcCanvas);
+function drawPC(){
+  const g = pcCanvas.getContext('2d');
+  g.fillStyle = '#14171c'; g.fillRect(0,0,512,320);
+  g.textAlign = 'center'; g.fillStyle = '#e6e6ea'; g.font = 'bold 30px sans-serif'; g.fillText('SKIN PC', 256, 44);
+  g.font = '20px sans-serif'; g.fillStyle = '#a4a6ad'; g.fillText('Touch a colour: ' + SKINS[skinIdx][0], 256, 78);
+  SKINS.forEach((sk,i)=>{
+    const x = 28 + (i%5)*96, y = 100 + Math.floor(i/5)*100;
+    g.fillStyle = '#' + sk[1].toString(16).padStart(6,'0'); g.fillRect(x,y,88,80);
+    g.strokeStyle = '#5a5e66'; g.lineWidth = 2; g.strokeRect(x,y,88,80);
+    if(i === skinIdx){ g.strokeStyle = '#ffffff'; g.lineWidth = 6; g.strokeRect(x-3,y-3,94,86); }
+  });
+  pcTex.needsUpdate = true;
+}
+drawPC();
+const SCR = {x:TX, y:1.2, z:TZ-0.03, w:0.68, h:0.42};
+const pcScreen = new THREE.Mesh(new THREE.PlaneGeometry(SCR.w, SCR.h), new THREE.MeshBasicMaterial({map:pcTex}));
+pcScreen.position.set(SCR.x, SCR.y, SCR.z); scene.add(pcScreen);
+function updatePC(){ // poke a colour on the screen with a hand
+  for(const h of hands){
+    if(!h.ctrl.visible) continue;
+    const p = new THREE.Vector3().copy(h.local).add(rig.position);
+    if(Math.abs(p.z - SCR.z) < 0.22 && Math.abs(p.x - SCR.x) < SCR.w/2 && Math.abs(p.y - SCR.y) < SCR.h/2){
+      const cx = (p.x - (SCR.x - SCR.w/2)) / SCR.w * 512, cy = (SCR.y + SCR.h/2 - p.y) / SCR.h * 320;
+      for(let i=0;i<SKINS.length;i++){
+        const x = 28 + (i%5)*96, y = 100 + Math.floor(i/5)*100;
+        if(cx >= x && cx <= x+88 && cy >= y && cy <= y+80 && i !== skinIdx){
+          skinIdx = i; applySkin(); drawPC();
+          try{ localStorage.setItem('skinIdx', String(i)); }catch(e){}
+        }
+      }
+    }
+  }
+}
+
+// ---------- Gorilla model on display (menu preview + statue near the spawn) ----------
+const showcase = new THREE.Group();
+const V = (x,y,z) => new THREE.Vector3(x,y,z);
+function limb(a, b, r1, r2){
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r2, r1, 1, 8, 1), armMat);
+  const dir = new THREE.Vector3().subVectors(b, a), len = dir.length();
+  m.position.copy(a).addScaledVector(dir, 0.5); m.scale.y = len;
+  m.quaternion.setFromUnitVectors(V(0,1,0), dir.normalize()); showcase.add(m);
+}
+function part(geo, mat, x, y, z, flat){
+  const m = new THREE.Mesh(geo, mat); m.position.set(x,y,z); if(flat) m.rotation.y = Math.PI; showcase.add(m);
+}
+const whiteMat = new THREE.MeshBasicMaterial({color:0xffffff}), blackMat = new THREE.MeshBasicMaterial({color:0x000000});
+part(new THREE.BoxGeometry(0.72,0.8,0.46), darkMat, 0,0.95,0);                    // torso
+part(new THREE.PlaneGeometry(0.46,0.6), greyMat, 0,0.95,-0.232, true);            // chest patch
+part(new THREE.BoxGeometry(0.46,0.42,0.42), darkMat, 0,1.56,-0.08);               // head
+part(new THREE.BoxGeometry(0.5,0.09,0.1), darkMat, 0,1.7,-0.3);                   // brow
+part(new THREE.BoxGeometry(0.26,0.2,0.07), greyMat, 0,1.47,-0.31);                // muzzle
+part(new THREE.PlaneGeometry(0.1,0.015), blackMat, 0,1.42,-0.347, true);          // mouth
+for(const x of [-0.1,0.1]){
+  part(new THREE.CircleGeometry(0.078,16), blackMat, x,1.6,-0.292, true);
+  part(new THREE.CircleGeometry(0.062,16), whiteMat, x,1.6,-0.294, true);
+  part(new THREE.CircleGeometry(0.03,12), blackMat, x,1.6,-0.296, true);
+}
+for(const s of [-1,1]){                                                           // arms, hands, legs, feet
+  limb(V(0.42*s,1.55,0), V(0.6*s,0.75,-0.28), 0.13, 0.07);
+  const hd = makeHand(); hd.scale.set(-1.3*s,1.3,1.3); hd.position.set(0.6*s,0.72,-0.3); showcase.add(hd);
+  limb(V(0.2*s,0.9,0.05), V(0.24*s,0.08,-0.08), 0.15, 0.1);
+  part(new THREE.BoxGeometry(0.2,0.1,0.3), darkMat, 0.26*s,0.05,-0.18);
+}
+showcase.children.slice(0,12).forEach(c=>{ c.position.y += 0.3; });
+showcase.position.set(0,0,4); showcase.rotation.y = Math.PI; scene.add(showcase);
+
+// ---------- Hands / physics ----------
+const HAND_R = 0.1, REACH = 1.2, WALK = 3.0, RUN_MAX = 9.0, SWING_MIN = 0.3, SWING_MAX = 3.0, JUMP_V = 5.2, MAXV = 10;
+const hands = [0,1].map(i => {
+  const ctrl = renderer.xr.getController(i); rig.add(ctrl);
+  const h = {ctrl, sq:false, sel:false, grab:false,
+    anchor:new THREE.Vector3(), local:new THREE.Vector3(), world:new THREE.Vector3(),
+    mesh:makeHand(), arm:makeArm(), prev:new THREE.Vector3(), hasPrev:false, rawPrev:new THREE.Vector3(), swing:0};
+  ctrl.addEventListener('connected', e=>{ h.right = !!(e.data && e.data.handedness==='right'); });
+  ctrl.addEventListener('squeezestart', ()=>h.sq=true);  ctrl.addEventListener('squeezeend', ()=>h.sq=false);
+  ctrl.addEventListener('selectstart',  ()=>h.sel=true); ctrl.addEventListener('selectend',  ()=>h.sel=false);
+  return h;
+});
+
+const legs = [makeArm(), makeArm()];
+legs.forEach(l=>{ l.visible = false; });
+const hipA = new THREE.Vector3(), footA = new THREE.Vector3();
+function updateLegs(){
+  const head = new THREE.Vector3().copy(camera.position).add(rig.position);
+  const f = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion); f.y = 0;
+  if(f.lengthSq() < 1e-4) f.set(0,0,-1); f.normalize();
+  const right = new THREE.Vector3(-f.z,0,f.x);
+  legs.forEach((l,i)=>{
+    const sd = i ? 1 : -1;
+    hipA.copy(head).addScaledVector(right,0.14*sd).addScaledVector(f,-0.1); hipA.y = head.y - 0.85;
+    footA.copy(hipA).addScaledVector(f,0.05); footA.y = rig.position.y + 0.04;
+    const dir = new THREE.Vector3().subVectors(footA, hipA), len = dir.length();
+    l.visible = len > 0.05; if(!l.visible) return;
+    l.position.copy(hipA).addScaledVector(dir,0.5);
+    l.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.normalize());
+    l.scale.set(1.3,len,1.3);
+  });
+}
+const vel = new THREE.Vector3(), flingV = new THREE.Vector3(), prevRig = new THREE.Vector3();
+const A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3();
+let grabIdx = -1;
+
+// pushes point p out of every box (expanded by radius r) into `out`; returns true if touching
+function resolve(p, r, out){
+  let hit = false; out.copy(p);
+  for(const b of boxes){
+    const cx = Math.max(b.min.x, Math.min(out.x, b.max.x));
+    const cy = Math.max(b.min.y, Math.min(out.y, b.max.y));
+    const cz = Math.max(b.min.z, Math.min(out.z, b.max.z));
+    const dx = out.x-cx, dy = out.y-cy, dz = out.z-cz, d2 = dx*dx+dy*dy+dz*dz;
+    if(d2 > r*r) continue;
+    hit = true;
+    if(d2 > 1e-8){ const d = Math.sqrt(d2), k = (r-d)/d; out.x+=dx*k; out.y+=dy*k; out.z+=dz*k; }
+    else {
+      const o = [out.x-b.min.x, b.max.x-out.x, out.y-b.min.y, b.max.y-out.y, out.z-b.min.z, b.max.z-out.z];
+      let i = 0; for(let j=1;j<6;j++) if(o[j]<o[i]) i=j;
+      const dist = o[i]+r;
+      if(i===0) out.x-=dist; else if(i===1) out.x+=dist; else if(i===2) out.y-=dist;
+      else if(i===3) out.y+=dist; else if(i===4) out.z-=dist; else out.z+=dist;
+    }
+  }
+  return hit;
+}
+
+let onGround = false;
+function readInput(){
+  const out = {x:0, y:0, jump:false};
+  const sess = renderer.xr.getSession && renderer.xr.getSession();
+  if(!sess) return out;
+  for(const src of sess.inputSources){
+    const gp = src.gamepad; if(!gp) continue;
+    if(src.handedness === 'left'){
+      const ax = gp.axes;
+      const useA = Math.hypot(ax[2]||0, ax[3]||0) >= Math.hypot(ax[0]||0, ax[1]||0);
+      out.x = useA ? (ax[2]||0) : (ax[0]||0); out.y = useA ? (ax[3]||0) : (ax[1]||0);
+    } else if(src.handedness === 'right'){
+      if((gp.buttons[4] && gp.buttons[4].pressed) || (gp.buttons[5] && gp.buttons[5].pressed)) out.jump = true;
+    }
+  }
+  return out;
+}
+
+function step(dt){
+  const H = camera.position;
+  prevRig.copy(rig.position);
+  const inp = readInput();
+  for(const h of hands){
+    h.local.copy(h.ctrl.position).sub(H).multiplyScalar(REACH).add(H);
+    h.world.copy(h.local).add(rig.position);
+    if(h.ctrl.visible){ // how fast the arm swings (relative to the head)
+      A.copy(h.ctrl.position).sub(H);
+      if(h.hasPrev) h.swing += (A.distanceTo(h.rawPrev)/dt - h.swing) * (1 - Math.exp(-dt*8));
+      h.rawPrev.copy(A); h.hasPrev = true;
+    }
+  }
+  // release grabs
+  hands.forEach((h,i)=>{
+    if(h.grab && !(h.sq||h.sel)){
+      h.grab = false;
+      if(grabIdx===i){
+        grabIdx = -1; vel.copy(flingV).clampLength(0,MAXV);
+        const j = hands.findIndex(o=>o.grab);
+        if(j>=0){ grabIdx = j; hands[j].anchor.copy(hands[j].world); }
+      }
+    }
+  });
+  // start grabs (hand touching a wall)
+  hands.forEach((h,i)=>{
+    if(h.ctrl.visible && (h.sq||h.sel) && !h.grab && resolve(h.world, HAND_R+0.06, B)){
+      h.grab = true; h.anchor.copy(h.world); grabIdx = i;
+    }
+  });
+
+  if(grabIdx >= 0){ // climbing: the grabbing hand stays fixed, the body moves
+    rig.position.copy(hands[grabIdx].anchor).sub(hands[grabIdx].local);
+    vel.set(0,0,0);
+    flingV.lerp(A.copy(rig.position).sub(prevRig).divideScalar(dt), 0.35);
+  } else {
+    // walking with the left thumbstick; swinging the arms makes you faster
+    const f = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion); f.y = 0;
+    if(f.lengthSq() < 1e-4) f.set(0,0,-1); f.normalize();
+    const r = new THREE.Vector3(-f.z,0,f.x);
+    let mx = inp.x, my = inp.y; const mag0 = Math.hypot(mx,my);
+    if(mag0 < 0.15){ mx = 0; my = 0; }
+    const mag = Math.min(1, mag0);
+    const swing = (hands[0].swing + hands[1].swing) / 2;
+    const speed = WALK + Math.min(Math.max((swing - SWING_MIN)/(SWING_MAX - SWING_MIN), 0), 1) * (RUN_MAX - WALK); // faster swing = faster run, capped at RUN_MAX
+    const target = new THREE.Vector3().addScaledVector(f, -my).addScaledVector(r, mx);
+    if(target.lengthSq() > 1e-6) target.normalize().multiplyScalar(mag * speed);
+    const k = 1 - Math.exp(-dt * (onGround ? 12 : 2));
+    vel.x += (target.x - vel.x) * k; vel.z += (target.z - vel.z) * k;
+    const hv = Math.hypot(vel.x, vel.z); if(hv > MAXV){ vel.x *= MAXV/hv; vel.z *= MAXV/hv; }
+    if(inp.jump && onGround){ vel.y = JUMP_V; onGround = false; }
+    vel.y -= 9.8*dt;
+    rig.position.addScaledVector(vel, dt);
+  }
+
+  // body collision (head, chest, feet)
+  let grounded = false;
+  for(let it=0; it<2; it++){
+    const head = C.copy(H).add(rig.position);
+    const pts = [[head.x,head.y,head.z,0.18],[head.x,head.y-0.45,head.z,0.2],[head.x,rig.position.y+0.3,head.z,0.3]];
+    for(const q of pts){
+      A.set(q[0],q[1],q[2]);
+      if(resolve(A, q[3], B)){
+        const p = B.sub(A); rig.position.add(p);
+        const n = p.clone().normalize(), vn = vel.dot(n);
+        if(vn < 0) vel.addScaledVector(n, -vn);
+        if(n.y > 0.5) grounded = true;
+      }
+    }
+  }
+  if(rig.position.y < 0){ rig.position.y = 0; if(vel.y<0) vel.y = 0; grounded = true; }
+  onGround = grounded;
+}
+
+function updateVisuals(){
+  const H = camera.position;
+  updateLegs();
+  const head = new THREE.Vector3().copy(H).add(rig.position);
+  const f = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion); f.y = 0;
+  if(f.lengthSq() < 1e-4) f.set(0,0,-1); f.normalize();
+  const right = new THREE.Vector3(-f.z,0,f.x);
+  torso.rotation.y = Math.atan2(-f.x,-f.z);
+  torso.position.copy(head).addScaledVector(f,-0.1); torso.position.y = head.y-0.5;
+  for(const h of hands){
+    h.mesh.visible = h.arm.visible = h.ctrl.visible;
+    if(!h.ctrl.visible) continue;
+    const w = h.grab ? h.anchor : h.world.copy(h.local).add(rig.position);
+    if(!h.grab && resolve(w, HAND_R, B)) w.copy(B);
+    h.mesh.position.copy(w); h.mesh.quaternion.copy(h.ctrl.quaternion);
+    // hand closes into a claw while grabbing
+    h.curl = (h.curl||0) + (((h.sq||h.sel) ? 1 : 0) - (h.curl||0)) * 0.4;
+    for(const fp of h.mesh.userData.fingers) fp.rotation.x = -1.35 * h.curl;
+    if(h.mesh.userData.thumb) h.mesh.userData.thumb.rotation.x = -0.9 * h.curl;
+    const side = Math.sign(A.copy(h.local).sub(H).dot(right)) || 1;
+    h.mesh.scale.x = -(h.right===undefined ? side : (h.right ? 1 : -1)); // thumb on the inner side
+    const sh = new THREE.Vector3().copy(torso.position).addScaledVector(right, 0.27*side); sh.y += 0.2;
+    const dir = new THREE.Vector3().copy(w).sub(sh), len = dir.length();
+    h.arm.position.copy(sh).addScaledVector(dir, 0.5);
+    h.arm.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.normalize());
+    h.arm.scale.set(1,len,1);
+  }
+}
+
+// ---------- Loop ----------
+const clock = new THREE.Clock(); let t = 0;
+renderer.xr.addEventListener('sessionstart', ()=>{ rig.position.set(0,0,8); vel.set(0,0,0); grabIdx=-1; hands.forEach(h=>{h.grab=false; h.hasPrev=false;}); });
+renderer.setAnimationLoop(()=>{
+  const dt = Math.min(clock.getDelta(), 0.05) || 0.011;
+  if(renderer.xr.isPresenting){ step(dt); updatePC(); updateVisuals(); }
+  else { // desktop preview: slow fly-around
+    t += dt*0.3; rig.position.set(0,0,0);
+    camera.position.set(Math.sin(t)*4.2, 1.6, 4+Math.cos(t)*4.2); camera.lookAt(0,1.0,4);
+    hands.forEach(h=>{h.mesh.visible=h.arm.visible=false;}); torso.visible = false; legs.forEach(l=>{l.visible=false;});
+  }
+  if(renderer.xr.isPresenting) torso.visible = true;
+  renderer.render(scene, camera);
+});
+addEventListener('resize', ()=>{ camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// ---------- Enter VR ----------
+const ui = document.getElementById('ui'), btn = document.getElementById('enter'), msg = document.getElementById('msg');
+if(navigator.xr){
+  navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
+    if(ok){ btn.disabled = false; btn.textContent = 'Enter VR'; }
+    else { btn.textContent = 'VR not available'; msg.textContent = 'This browser can’t start an immersive VR session. Open the page in the Meta Quest Browser.'; }
+  }).catch(()=>{ btn.textContent = 'VR not available'; });
+} else { btn.textContent = 'VR not available'; msg.textContent = 'WebXR isn’t supported here. Open the page in the Meta Quest Browser.'; }
+btn.onclick = async ()=>{
+  try{
+    // try progressively simpler session configs; some browsers reject unsupported feature lists
+    const configs = [{optionalFeatures:['local-floor']}, {}];
+    let s = null, lastErr = null;
+    for(const cfg of configs){
+      try{ s = await navigator.xr.requestSession('immersive-vr', cfg); break; }catch(err){ lastErr = err; }
+    }
+    if(!s) throw lastErr || new Error('no session');
+    let floor = true;
+    try{ await s.requestReferenceSpace('local-floor'); }catch(err){ floor = false; }
+    renderer.xr.setReferenceSpaceType(floor ? 'local-floor' : 'local');
+    camera.position.y = 0;
+    await renderer.xr.setSession(s);
+    ui.style.display = 'none';
+    s.addEventListener('end', ()=>{ ui.style.display = 'flex'; });
+  }catch(e){ msg.textContent = 'Could not start VR: ' + e.message; }
+};
+</script>
+</body>
+</html>
